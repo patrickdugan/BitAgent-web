@@ -1,0 +1,299 @@
+import { getWorkflow, saveWorkflow, type WebWorkflow } from "../../../db/workflows";
+
+const DEMO_ADDRESS = "tb1qaq2r94k56d0p3jfelkwf8e4ec3cf826fc32fx7";
+const BECH32_ALPHABET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const BECH32M_CONST = 0x2bc830a3;
+
+function bech32Polymod(values: number[]) {
+  const generators = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  let checksum = 1;
+  for (const value of values) {
+    const top = checksum >>> 25;
+    checksum = ((checksum & 0x1ffffff) << 5) ^ value;
+    for (let index = 0; index < generators.length; index++) {
+      if ((top >>> index) & 1) checksum ^= generators[index];
+    }
+  }
+  return checksum >>> 0;
+}
+
+function convertBits(values: number[], from: number, to: number) {
+  let accumulator = 0;
+  let bits = 0;
+  const output: number[] = [];
+  const mask = (1 << to) - 1;
+  for (const value of values) {
+    if (value < 0 || value >>> from !== 0) throw new Error("invalid address data");
+    accumulator = (accumulator << from) | value;
+    bits += from;
+    while (bits >= to) {
+      bits -= to;
+      output.push((accumulator >>> bits) & mask);
+    }
+  }
+  if (bits >= from || ((accumulator << (to - bits)) & mask)) {
+    throw new Error("invalid address padding");
+  }
+  return output;
+}
+
+async function isValidTestnetAddress(address: string) {
+  try {
+    if (/^tb1/i.test(address)) {
+      if (address !== address.toLowerCase() && address !== address.toUpperCase()) return false;
+      const normalized = address.toLowerCase();
+      const separator = normalized.lastIndexOf("1");
+      if (separator < 1 || separator + 7 > normalized.length || normalized.length > 90) return false;
+      const hrp = normalized.slice(0, separator);
+      const data = Array.from(normalized.slice(separator + 1), (character) => {
+        const value = BECH32_ALPHABET.indexOf(character);
+        if (value < 0) throw new Error("invalid character");
+        return value;
+      });
+      const expanded = [
+        ...Array.from(hrp, (character) => character.charCodeAt(0) >>> 5),
+        0,
+        ...Array.from(hrp, (character) => character.charCodeAt(0) & 31)
+      ];
+      const checksum = bech32Polymod([...expanded, ...data]);
+      const payload = data.slice(0, -6);
+      const version = payload[0];
+      if (hrp !== "tb" || version === undefined || version > 16) return false;
+      const program = convertBits(payload.slice(1), 5, 8);
+      if (program.length < 2 || program.length > 40) return false;
+      if (version === 0 && ![20, 32].includes(program.length)) return false;
+      return version === 0 ? checksum === 1 : checksum === BECH32M_CONST;
+    }
+
+    let value = 0n;
+    for (const character of address) {
+      const digit = BASE58_ALPHABET.indexOf(character);
+      if (digit < 0) return false;
+      value = value * 58n + BigInt(digit);
+    }
+    let hex = value.toString(16);
+    if (hex.length % 2) hex = `0${hex}`;
+    const decoded = hex
+      ? Array.from({ length: hex.length / 2 }, (_, index) =>
+          Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16))
+      : [];
+    let leading = 0;
+    while (address[leading] === "1") leading++;
+    const bytes = new Uint8Array([...new Array(leading).fill(0), ...decoded]);
+    if (bytes.length !== 25 || ![111, 196].includes(bytes[0])) return false;
+    const body = bytes.slice(0, 21);
+    const first = await crypto.subtle.digest("SHA-256", body);
+    const second = new Uint8Array(await crypto.subtle.digest("SHA-256", first));
+    return bytes.slice(21).every((byte, index) => byte === second[index]);
+  } catch {
+    return false;
+  }
+}
+
+async function hash(value: string) {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (item) => item.toString(16).padStart(2, "0")).join("");
+}
+
+function response(state: WebWorkflow, status = 200) {
+  return Response.json({ state }, {
+    status,
+    headers: { "cache-control": "no-store" }
+  });
+}
+
+function requireState(state: WebWorkflow | null): WebWorkflow {
+  if (!state) throw new Error("Workflow was not found");
+  return state;
+}
+
+function fresh(state: WebWorkflow) {
+  if (!state.simulation) throw new Error("Simulate the action first");
+  if (Date.now() >= new Date(state.simulation.expiresAt).getTime()) {
+    throw new Error("The simulation is stale. Simulate again before approval.");
+  }
+  return state.simulation;
+}
+
+export async function GET(request: Request) {
+  const id = new URL(request.url).searchParams.get("id");
+  if (!id) return Response.json({ error: "id is required" }, { status: 400 });
+  const state = await getWorkflow(id);
+  if (!state) return Response.json({ error: "Workflow was not found" }, { status: 404 });
+  return response(state);
+}
+
+export async function POST(request: Request) {
+  try {
+    const input = await request.json() as {
+      operation?: string;
+      workflowId?: string;
+      amountSats?: string;
+      destinationAddress?: string;
+      decision?: string;
+      referral?: {
+        referrerId?: string;
+        campaignId?: string;
+        intendedWorkflow?: string;
+        strategyTemplateId?: string;
+      };
+    };
+    const now = new Date().toISOString();
+    if (input.operation === "start") {
+      const intended = input.referral?.intendedWorkflow;
+      const intent = intended === "starter_strategy" || intended === "withdraw_bitcoin"
+        ? intended
+        : "deposit_bitcoin";
+      const id = `workflow_${(await hash(`${now}:${crypto.randomUUID()}`)).slice(0, 24)}`;
+      const state: WebWorkflow = {
+        id,
+        stage: "wallet_required",
+        currentIntent: intent,
+        wallet: { connected: false, confirmedBalanceSats: "0" },
+        deposit: { status: "not_started", confirmations: 0, requiredConfirmations: 2 },
+        referral: input.referral?.referrerId && input.referral.campaignId
+          ? {
+              referrerId: input.referral.referrerId,
+              campaignId: input.referral.campaignId,
+              intendedWorkflow: intent,
+              strategyTemplateId: input.referral.strategyTemplateId,
+              status: "pending"
+            }
+          : undefined,
+        updatedAt: now
+      };
+      await saveWorkflow(state);
+      return response(state, 201);
+    }
+
+    const state = requireState(await getWorkflow(String(input.workflowId || "")));
+    if (input.operation === "connect") {
+      state.wallet.connected = true;
+      state.wallet.address = DEMO_ADDRESS;
+      state.stage = "deposit_address_ready";
+    } else if (input.operation === "prepare_deposit") {
+      if (!state.wallet.connected) throw new Error("Connect the demo wallet first");
+      state.deposit = {
+        status: "awaiting",
+        confirmations: 0,
+        requiredConfirmations: 2,
+        address: state.wallet.address
+      };
+      state.stage = "deposit_pending";
+    } else if (input.operation === "confirm_deposit") {
+      if (state.deposit.status !== "awaiting") throw new Error("Prepare the deposit address first");
+      const amount = BigInt(input.amountSats || "0");
+      if (amount <= 0n) throw new Error("Deposit amount must be positive");
+      const txid = await hash(`${state.id}:deposit`);
+      state.deposit = {
+        ...state.deposit,
+        status: "confirmed",
+        confirmations: 2,
+        amountSats: amount.toString(),
+        txid,
+        utxoRef: await hash(`${txid}:0:${amount}`)
+      };
+      state.wallet.confirmedBalanceSats = amount.toString();
+      state.stage = "deposit_confirmed";
+    } else if (input.operation === "simulate_strategy") {
+      if (state.deposit.status !== "confirmed") throw new Error("The Bitcoin deposit is not confirmed");
+      const amount = BigInt(input.amountSats || "0");
+      const fee = 900n;
+      const balance = BigInt(state.wallet.confirmedBalanceSats);
+      if (amount <= 0n || amount + fee > balance) throw new Error("Insufficient confirmed balance");
+      const expectedAtoms = amount * 6500000n / 100n;
+      const payload = `tl5${(1).toString(36)},${(2).toString(36)},${amount.toString(36)},${expectedAtoms.toString(36)},0,1`;
+      const expiresAt = new Date(Date.now() + 60_000).toISOString();
+      const simulationHash = await hash(JSON.stringify({ amount: amount.toString(), fee: "900", payload, expiresAt }));
+      state.currentIntent = "starter_strategy";
+      state.simulation = {
+        action: "starter_strategy",
+        hash: simulationHash,
+        amountSats: amount.toString(),
+        payload,
+        effects: [
+          { label: "Lock tlBTC", amount: `${amount} sats` },
+          { label: "Limit credit", amount: `${expectedAtoms} tlUSD atoms` },
+          { label: "Create", amount: "1 post-only order" }
+        ],
+        networkFeeSats: "900",
+        balanceAfterSats: (balance - amount - fee).toString(),
+        expiresAt
+      };
+      state.approval = undefined;
+      state.execution = undefined;
+      state.stage = "strategy_simulated";
+    } else if (input.operation === "simulate_withdrawal") {
+      const amount = BigInt(input.amountSats || "0");
+      const fee = 600n;
+      const balance = BigInt(state.wallet.confirmedBalanceSats);
+      const destinationAddress = String(input.destinationAddress || "");
+      if (!(await isValidTestnetAddress(destinationAddress))) {
+        throw new Error("Enter a valid Bitcoin testnet address");
+      }
+      if (amount <= 0n || amount + fee > balance) throw new Error("Insufficient confirmed balance");
+      const expiresAt = new Date(Date.now() + 60_000).toISOString();
+      state.currentIntent = "withdraw_bitcoin";
+      state.simulation = {
+        action: "withdraw_bitcoin",
+        hash: await hash(JSON.stringify({ amount: amount.toString(), fee: "600", destinationAddress, expiresAt })),
+        amountSats: amount.toString(),
+        destinationAddress,
+        effects: [{ label: "Send BTC", amount: `${amount} sats` }],
+        networkFeeSats: "600",
+        balanceAfterSats: (balance - amount - fee).toString(),
+        expiresAt
+      };
+      state.approval = undefined;
+      state.execution = undefined;
+      state.stage = "withdrawal_simulated";
+    } else if (input.operation === "request_approval") {
+      const simulation = fresh(state);
+      state.approval = { status: "pending", simulationHash: simulation.hash };
+      state.stage = `${simulation.action === "starter_strategy" ? "strategy" : "withdrawal"}_approval_pending`;
+    } else if (input.operation === "resolve_approval") {
+      const simulation = fresh(state);
+      if (state.approval?.status !== "pending") throw new Error("No wallet approval is pending");
+      state.approval.status = input.decision === "approve" ? "approved" : "rejected";
+      state.stage = state.approval.status === "approved"
+        ? `${simulation.action === "starter_strategy" ? "strategy" : "withdrawal"}_approved`
+        : `${simulation.action === "starter_strategy" ? "strategy" : "withdrawal"}_simulated`;
+    } else if (input.operation === "execute") {
+      const simulation = fresh(state);
+      if (state.approval?.status !== "approved" || state.approval.simulationHash !== simulation.hash) {
+        throw new Error("The exact simulation is not approved");
+      }
+      if (!state.execution) {
+        state.execution = {
+          status: "submitted",
+          txid: await hash(`${state.id}:${simulation.hash}:scripted-demo`),
+          orderId: simulation.action === "starter_strategy"
+            ? `order_${simulation.hash.slice(0, 20)}`
+            : undefined
+        };
+      }
+      state.stage = `${simulation.action === "starter_strategy" ? "strategy" : "withdrawal"}_submitted`;
+    } else if (input.operation === "verify") {
+      const simulation = state.simulation;
+      if (!simulation) throw new Error("Execute the approved simulation first");
+      if (!state.execution) throw new Error("Execute the approved simulation first");
+      state.execution.status = "verified";
+      state.wallet.confirmedBalanceSats = simulation.balanceAfterSats;
+      state.stage = `${simulation.action === "starter_strategy" ? "strategy" : "withdrawal"}_verified`;
+      if (simulation.action === "starter_strategy" && state.referral?.status === "pending") {
+        state.referral.status = "activated";
+      }
+    } else {
+      throw new Error("Unsupported operation");
+    }
+    state.updatedAt = now;
+    await saveWorkflow(state);
+    return response(state);
+  } catch (error) {
+    return Response.json({
+      error: error instanceof Error ? error.message : "Workflow action failed"
+    }, { status: 400 });
+  }
+}
