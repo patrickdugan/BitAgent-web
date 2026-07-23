@@ -82,6 +82,7 @@ export function LaunchClient() {
   const [withdrawAmount, setWithdrawAmount] = useState("50000");
   const [withdrawAddress, setWithdrawAddress] = useState("");
   const [showWithdraw, setShowWithdraw] = useState(false);
+  const [fundingRail, setFundingRail] = useState<"bitcoin" | "near_intents">("bitcoin");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -184,6 +185,14 @@ export function LaunchClient() {
       }]);
       return;
     }
+    if (/(near intents|cross[- ]chain|deposit (?:eth|usdc)|use (?:eth|usdc))/i.test(message)) {
+      setFundingRail("near_intents");
+      setMessages((items) => [...items, {
+        role: "agent",
+        text: "NEAR Intents is the default EVM cross-chain adapter. It discovers current assets, simulates exact input, minimum BTC output, fees, refund address, deposit address and expiry, then requires wallet approval. This hosted demo keeps that funded action disabled until its origin-wallet broker is connected."
+      }]);
+      return;
+    }
     if (/(strategy|use part|use some|put .*bitcoin)/i.test(message)) {
       const amount = amountFrom(message);
       if (!state.wallet.connected || state.deposit.status !== "confirmed") {
@@ -235,14 +244,14 @@ export function LaunchClient() {
     <div className="shell">
       <header className="topbar">
         <div className="brand"><span className="brandMark">B</span><span>BitAgent</span></div>
-        <div className="network"><span /> Bitcoin testnet4 demo</div>
+        <div className="network"><span /> Bitcoin testnet4 + NEAR Intents</div>
       </header>
 
       <main>
         <section className="hero">
-          <p className="eyebrow">Launch kernel · one safe path</p>
+          <p className="eyebrow">Launch kernel · chain abstraction, explicit trust</p>
           <h1>Put Bitcoin to work<br />without handing over the keys.</h1>
-          <p className="lede">Deposit, simulate one TradeLayer order, approve in your wallet, verify, and withdraw the remainder.</p>
+          <p className="lede">Deposit native Bitcoin or preview an ETH/USDC route through NEAR Intents, then simulate one TradeLayer order, approve, verify, and withdraw.</p>
           <div className="guardrail">BitAgent never asks for a seed phrase, private key, mnemonic, or WIF.</div>
         </section>
 
@@ -292,9 +301,41 @@ export function LaunchClient() {
 
               {state.wallet.connected && state.deposit.status === "not_started" && (
                 <article className="card">
-                  <h3>Receive Bitcoin</h3>
-                  <p>Generate the wallet-owned testnet deposit address.</p>
-                  <button className="primary" disabled={busy} onClick={() => act("prepare_deposit")}>Generate deposit address</button>
+                  <p className="eyebrow">Funding rail</p>
+                  <div className="railChooser" role="group" aria-label="Funding rail">
+                    <button
+                      className={fundingRail === "bitcoin" ? "railOption active" : "railOption"}
+                      onClick={() => setFundingRail("bitcoin")}
+                    >
+                      <strong>Native Bitcoin</strong>
+                      <span>Direct UTXO deposit</span>
+                    </button>
+                    <button
+                      className={fundingRail === "near_intents" ? "railOption active" : "railOption"}
+                      onClick={() => setFundingRail("near_intents")}
+                    >
+                      <strong>ETH / USDC</strong>
+                      <span>NEAR Intents 1Click</span>
+                    </button>
+                  </div>
+                  {fundingRail === "bitcoin" ? (
+                    <>
+                      <h3>Receive Bitcoin</h3>
+                      <p>Generate the wallet-owned testnet deposit address.</p>
+                      <button className="primary" disabled={busy} onClick={() => act("prepare_deposit")}>Generate deposit address</button>
+                    </>
+                  ) : (
+                    <div className="nearRail">
+                      <h3>NEAR Intents cross-chain entry</h3>
+                      <p>Official 1Click quote/status adapter: current token discovery, minimum BTC output, fees, refund state, and destination transaction evidence.</p>
+                      <div className="effects">
+                        <div className="effect"><span>Swap</span><strong>Solver quote</strong></div>
+                        <div className="effect"><span>Control</span><strong>Wallet approval</strong></div>
+                        <div className="effect"><span>Exit</span><strong>Native BTC</strong></div>
+                      </div>
+                      <p className="railNotice">Preview integrated locally. Funded hosted execution is disabled until the wallet-owned origin broker is installed.</p>
+                    </div>
+                  )}
                 </article>
               )}
 
@@ -412,6 +453,7 @@ export function LaunchClient() {
             <div className="quickPrompts">
               {[
                 "Help me deposit Bitcoin.",
+                "Use USDC through NEAR Intents.",
                 "Use 100000 sats in the starter TradeLayer strategy.",
                 "Help me withdraw my Bitcoin."
               ].map((prompt) => <button key={prompt} onClick={() => setInput(prompt)}>{prompt}</button>)}

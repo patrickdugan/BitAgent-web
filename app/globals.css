@@ -66,6 +66,13 @@ aside { padding: 44px 34px 44px 0; border-right: 1px solid var(--line); }
 .card.verified { border-color: rgba(215,255,63,.42); }
 .card h3 { margin: 0 0 9px; font-size: 17px; }
 .card p { margin: 6px 0; color: var(--muted); line-height: 1.5; }
+.railChooser { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 9px; margin: 0 0 22px; }
+.railOption { display: grid; gap: 5px; padding: 15px; border: 1px solid var(--line); border-radius: 10px; background: #11120f; color: var(--muted); text-align: left; }
+.railOption strong { color: var(--ink); }
+.railOption span { font-size: 12px; }
+.railOption.active { border-color: rgba(215,255,63,.5); background: rgba(215,255,63,.06); }
+.nearRail { padding-top: 3px; }
+.railNotice { margin-top: 16px!important; padding: 12px 14px; border-left: 2px solid var(--orange); background: rgba(255,113,69,.06); color: #d6b4a8!important; font-size: 13px; }
 .mono { overflow-wrap: anywhere; color: var(--ink)!important; font: 12px "SFMono-Regular",Consolas,monospace; }
 .effects { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 1px; margin: 18px 0; background: var(--line); border: 1px solid var(--line); }
 .effect { padding: 14px; background: #11120f; }
@@ -101,5 +108,6 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 25px
   .journey li::after { display: none; }
   .conversation { padding: 34px 0 40px; }
   .effects { grid-template-columns: 1fr; }
+  .railChooser { grid-template-columns: 1fr; }
   footer { flex-direction: column; }
 }

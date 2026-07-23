@@ -47,7 +47,7 @@ test("server-renders the BitAgent launch surface and absolute referral metadata"
     assert.equal(response.status, 200);
     const html = await response.text();
     assert.match(html, /<title>BitAgent — Bitcoin to TradeLayer<\/title>/i);
-    assert.match(html, /https:\/\/bitagent\.example\/og\.png/i);
+    assert.match(html, /https:\/\/bitagent\.example\/og-near\.png/i);
     assert.match(html, /Restoring BitAgent/i);
     assert.doesNotMatch(html, /codex-preview|Your site is taking shape|react-loading-skeleton/i);
 
@@ -58,6 +58,7 @@ test("server-renders the BitAgent launch surface and absolute referral metadata"
     assert.match(client, /Put Bitcoin to work/i);
     assert.match(client, /without handing over the keys/i);
     assert.match(client, /Simulation-first/i);
+    assert.match(client, /NEAR Intents cross-chain entry/i);
     assert.doesNotMatch(client, /codex-preview|Your site is taking shape|react-loading-skeleton/i);
   });
 });

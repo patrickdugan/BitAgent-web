@@ -4,7 +4,7 @@ import "./globals.css";
 
 const title = "BitAgent — Bitcoin to TradeLayer";
 const description =
-  "A simulation-first, referral-driven Bitcoin onboarding journey for one supported TradeLayer strategy.";
+  "A simulation-first Bitcoin and NEAR Intents onboarding journey for one supported TradeLayer strategy.";
 
 export async function generateMetadata(): Promise<Metadata> {
   const requestHeaders = await headers();
@@ -14,7 +14,7 @@ export async function generateMetadata(): Promise<Metadata> {
     requestHeaders.get("host") ??
     "bitagent.openai.site";
   const origin = `${protocol}://${host}`;
-  const preview = new URL("/og.png", origin).toString();
+  const preview = new URL("/og-near.png", origin).toString();
 
   return {
     metadataBase: new URL(origin),
