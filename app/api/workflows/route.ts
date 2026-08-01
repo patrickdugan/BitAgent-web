@@ -97,6 +97,70 @@ async function hash(value: string) {
   return Array.from(new Uint8Array(digest), (item) => item.toString(16).padStart(2, "0")).join("");
 }
 
+function canonical(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  return `{${Object.entries(value as Record<string, unknown>)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, child]) => `${JSON.stringify(key)}:${canonical(child)}`)
+    .join(",")}}`;
+}
+
+async function validateOriginWallet(value: unknown): Promise<NonNullable<WebWorkflow["originWallet"]>> {
+  if (!value || typeof value !== "object") throw new Error("Public origin-wallet session is required");
+  const rejectSecrets = (child: unknown, field = "originWallet") => {
+    if (!child || typeof child !== "object") return;
+    for (const [key, nested] of Object.entries(child as Record<string, unknown>)) {
+      if (/(?:private.?key|seed|mnemonic|secret|wif)/i.test(key)) {
+        throw new Error(`Secret-bearing field ${field}.${key} is prohibited`);
+      }
+      rejectSecrets(nested, `${field}.${key}`);
+    }
+  };
+  rejectSecrets(value);
+  const raw = value as Record<string, unknown>;
+  if (raw.provider !== "phantom" && raw.provider !== "metamask") throw new Error("Unsupported origin-wallet provider");
+  if (raw.status !== "connected" || !Array.isArray(raw.accounts) || raw.accounts.length === 0) {
+    throw new Error("Origin wallet returned no connected accounts");
+  }
+  if (typeof raw.connectedAt !== "string" || !Number.isFinite(Date.parse(raw.connectedAt))) {
+    throw new Error("Origin-wallet session time is invalid");
+  }
+  const accounts = raw.accounts.map((entry) => {
+    if (!entry || typeof entry !== "object") throw new Error("Origin-wallet account is invalid");
+    const account = entry as Record<string, unknown>;
+    const ethereum = account.environment === "ethereum"
+      && account.network === "sepolia"
+      && account.caip2 === "eip155:11155111"
+      && typeof account.address === "string"
+      && /^0x[a-fA-F0-9]{40}$/.test(account.address);
+    const solana = account.environment === "solana"
+      && account.network === "devnet"
+      && account.caip2 === "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
+      && typeof account.address === "string"
+      && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(account.address);
+    if (!ethereum && !solana) throw new Error("Origin-wallet account does not match a supported testnet scope");
+    const caip10 = `${account.caip2}:${account.address}`;
+    if (account.caip10 !== caip10) throw new Error("Origin-wallet CAIP-10 account is inconsistent");
+    return {
+      environment: account.environment as "ethereum" | "solana",
+      network: account.network as "sepolia" | "devnet",
+      address: String(account.address),
+      caip2: account.caip2 as "eip155:11155111" | "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+      caip10
+    };
+  });
+  const expectedHash = await hash(canonical({ provider: raw.provider, accounts, connectedAt: raw.connectedAt }));
+  if (raw.sessionHash !== expectedHash) throw new Error("Origin-wallet session hash is invalid");
+  return {
+    provider: raw.provider,
+    status: "connected",
+    accounts,
+    connectedAt: raw.connectedAt,
+    sessionHash: expectedHash
+  };
+}
+
 function response(state: WebWorkflow, status = 200) {
   return Response.json({ state }, {
     status,
@@ -133,6 +197,7 @@ export async function POST(request: Request) {
       amountSats?: string;
       destinationAddress?: string;
       decision?: string;
+      originWallet?: unknown;
       referral?: {
         referrerId?: string;
         campaignId?: string;
@@ -169,7 +234,9 @@ export async function POST(request: Request) {
     }
 
     const state = requireState(await getWorkflow(String(input.workflowId || "")));
-    if (input.operation === "connect") {
+    if (input.operation === "connect_origin_wallet") {
+      state.originWallet = await validateOriginWallet(input.originWallet);
+    } else if (input.operation === "connect") {
       state.wallet.connected = true;
       state.wallet.address = DEMO_ADDRESS;
       state.stage = "deposit_address_ready";

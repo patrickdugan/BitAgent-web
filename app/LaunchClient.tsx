@@ -1,12 +1,14 @@
 "use client";
 
 import { FormEvent, useEffect, useMemo, useState } from "react";
+import type { OriginWalletSession } from "./wallets/types";
 
 type WebWorkflow = {
   id: string;
   stage: string;
   currentIntent: "deposit_bitcoin" | "starter_strategy" | "withdraw_bitcoin";
   wallet: { connected: boolean; address?: string; confirmedBalanceSats: string };
+  originWallet?: OriginWalletSession;
   deposit: {
     status: "not_started" | "awaiting" | "confirmed";
     confirmations: number;
@@ -154,6 +156,27 @@ export function LaunchClient() {
     }
   }
 
+  async function connectOriginWallet(provider: "phantom" | "metamask") {
+    if (!state || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const originWallet = provider === "phantom"
+        ? await (await import("./wallets/phantom")).connectPhantomTestnets()
+        : await (await import("./wallets/metamask")).connectMetaMaskTestnets();
+      const next = await request({ operation: "connect_origin_wallet", workflowId: state.id, originWallet });
+      setState(next);
+      setMessages((items) => [...items, {
+        role: "agent",
+        text: `${provider === "phantom" ? "Phantom" : "MetaMask"} connected with public Sepolia/Solana devnet accounts. No key material was shared.`
+      }]);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Origin wallet connection failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function sendMessage(event: FormEvent) {
     event.preventDefault();
     const message = input.trim();
@@ -185,11 +208,11 @@ export function LaunchClient() {
       }]);
       return;
     }
-    if (/(near intents|cross[- ]chain|deposit (?:eth|usdc)|use (?:eth|usdc))/i.test(message)) {
+    if (/(near intents|cross[- ]chain|phantom|metamask|solana|deposit (?:eth|sol|usdc)|use (?:eth|sol|usdc))/i.test(message)) {
       setFundingRail("near_intents");
       setMessages((items) => [...items, {
         role: "agent",
-        text: "NEAR Intents is the default EVM cross-chain adapter. It discovers current assets, simulates exact input, minimum BTC output, fees, refund address, deposit address and expiry, then requires wallet approval. This hosted demo keeps that funded action disabled until its origin-wallet broker is connected."
+        text: "NEAR Intents is the cross-chain rail. Connect Phantom first or MetaMask second for public Sepolia and Solana devnet accounts; every funded action still needs an exact simulation and a separate wallet approval."
       }]);
       return;
     }
@@ -244,14 +267,14 @@ export function LaunchClient() {
     <div className="shell">
       <header className="topbar">
         <div className="brand"><span className="brandMark">B</span><span>BitAgent</span></div>
-        <div className="network"><span /> Bitcoin testnet4 + NEAR Intents</div>
+        <div className="network"><span /> BTC testnet4 · Sepolia · Solana devnet · NEAR</div>
       </header>
 
       <main>
         <section className="hero">
-          <p className="eyebrow">Launch kernel · chain abstraction, explicit trust</p>
+          <p className="eyebrow">Launch kernel · multichain authority, explicit trust</p>
           <h1>Put Bitcoin to work<br />without handing over the keys.</h1>
-          <p className="lede">Deposit native Bitcoin or preview an ETH/USDC route through NEAR Intents, then simulate one TradeLayer order, approve, verify, and withdraw.</p>
+          <p className="lede">Deposit native Bitcoin or prepare ETH, SOL, and USDC routes through NEAR, with Phantom-first and MetaMask fallback authority, then approve, verify, and withdraw.</p>
           <div className="guardrail">BitAgent never asks for a seed phrase, private key, mnemonic, or WIF.</div>
         </section>
 
@@ -314,8 +337,8 @@ export function LaunchClient() {
                       className={fundingRail === "near_intents" ? "railOption active" : "railOption"}
                       onClick={() => setFundingRail("near_intents")}
                     >
-                      <strong>ETH / USDC</strong>
-                      <span>NEAR Intents 1Click</span>
+                      <strong>ETH / SOL / USDC</strong>
+                      <span>NEAR + multichain wallet</span>
                     </button>
                   </div>
                   {fundingRail === "bitcoin" ? (
@@ -329,11 +352,27 @@ export function LaunchClient() {
                       <h3>NEAR Intents cross-chain entry</h3>
                       <p>Official 1Click quote/status adapter: current token discovery, minimum BTC output, fees, refund state, and destination transaction evidence.</p>
                       <div className="effects">
-                        <div className="effect"><span>Swap</span><strong>Solver quote</strong></div>
-                        <div className="effect"><span>Control</span><strong>Wallet approval</strong></div>
+                        <div className="effect"><span>Ethereum</span><strong>Sepolia</strong></div>
+                        <div className="effect"><span>Solana</span><strong>Devnet</strong></div>
                         <div className="effect"><span>Exit</span><strong>Native BTC</strong></div>
                       </div>
-                      <p className="railNotice">Preview integrated locally. Funded hosted execution is disabled until the wallet-owned origin broker is installed.</p>
+                      {!state.originWallet ? (
+                        <>
+                          <p>Connect only public accounts. BitAgent receives no generic wallet RPC capability.</p>
+                          <div className="buttonRow">
+                            <button className="primary" disabled={busy} onClick={() => connectOriginWallet("phantom")}>Connect Phantom</button>
+                            <button className="secondary" disabled={busy} onClick={() => connectOriginWallet("metamask")}>Connect MetaMask</button>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="originSession">
+                          <p className="eyebrow">{state.originWallet.provider} connected</p>
+                          {state.originWallet.accounts.map((account) => (
+                            <p className="mono" key={account.caip10}>{account.environment} · {account.address}</p>
+                          ))}
+                        </div>
+                      )}
+                      <p className="railNotice">Testnet connectors are live locally. No transfer is requested until a current quote produces exact effects, fees, expiry, and a matching approval hash.</p>
                     </div>
                   )}
                 </article>
@@ -453,7 +492,7 @@ export function LaunchClient() {
             <div className="quickPrompts">
               {[
                 "Help me deposit Bitcoin.",
-                "Use USDC through NEAR Intents.",
+                "Use USDC from Phantom through NEAR Intents.",
                 "Use 100000 sats in the starter TradeLayer strategy.",
                 "Help me withdraw my Bitcoin."
               ].map((prompt) => <button key={prompt} onClick={() => setInput(prompt)}>{prompt}</button>)}
@@ -470,7 +509,7 @@ export function LaunchClient() {
 
       <footer>
         <span>Simulation-first · explicit approval · verifiable outcomes</span>
-        <span>Scripted demo only — no transaction is broadcast.</span>
+        <span>Testnet only — wallet prompts remain simulation-bound.</span>
       </footer>
     </div>
   );

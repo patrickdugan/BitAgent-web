@@ -9,6 +9,19 @@ export type WebWorkflow = {
     address?: string;
     confirmedBalanceSats: string;
   };
+  originWallet?: {
+    provider: "phantom" | "metamask";
+    status: "connected";
+    accounts: Array<{
+      environment: "ethereum" | "solana";
+      network: "sepolia" | "devnet";
+      address: string;
+      caip2: "eip155:11155111" | "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
+      caip10: string;
+    }>;
+    connectedAt: string;
+    sessionHash: string;
+  };
   deposit: {
     status: "not_started" | "awaiting" | "confirmed";
     confirmations: number;
