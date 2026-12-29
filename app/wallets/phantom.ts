@@ -1,5 +1,5 @@
 import { SystemInstruction, SystemProgram, Transaction } from "@solana/web3.js";
-import { assertApprovedPlan, publicSession } from "./session";
+import { assertApprovedPlan, decimalToHex, publicSession } from "./session";
 import type { BrowserWalletExecution, BrowserWalletPlan, OriginWalletAccount, OriginWalletSession } from "./types";
 
 type PhantomSdk = InstanceType<(typeof import("@phantom/browser-sdk"))["BrowserSDK"]>;
@@ -47,7 +47,7 @@ export async function connectPhantomTestnets(): Promise<OriginWalletSession> {
 }
 
 function hex(value: string) {
-  return `0x${BigInt(value).toString(16)}`;
+  return decimalToHex(value);
 }
 
 export async function executePhantomPlan(

@@ -165,3 +165,163 @@ test("D1 rejects forged or secret-bearing origin wallet sessions", async () => {
     assert.match((await response.json()).error, /Secret-bearing field/i);
   });
 });
+
+test("metadata sanitizes untrusted forwarded headers and sets security headers", async () => {
+  await withWorker(async (worker) => {
+    const response = await worker.dispatchFetch("https://bitagent.example/", {
+      headers: {
+        accept: "text/html",
+        "x-forwarded-proto": "javascript",
+        "x-forwarded-host": "evil.example@bitagent.example/pwn"
+      }
+    });
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(response.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+    assert.match(html, /https:\/\/bitagent\.openai\.site\/og-near\.png/i);
+    assert.doesNotMatch(html, /javascript:|evil\.example/i);
+  });
+});
+
+test("workflow API enforces origin, JSON content-type, bounded inputs, and state transitions", async () => {
+  await withWorker(async (worker) => {
+    const crossOrigin = await worker.dispatchFetch("https://bitagent.example/api/workflows", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://attacker.example" },
+      body: JSON.stringify({ operation: "start" })
+    });
+    assert.equal(crossOrigin.status, 403);
+
+    const wrongType = await worker.dispatchFetch("https://bitagent.example/api/workflows", {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: JSON.stringify({ operation: "start" })
+    });
+    assert.equal(wrongType.status, 415);
+
+    const badReferral = await worker.dispatchFetch("https://bitagent.example/api/workflows", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        operation: "start",
+        referral: { referrerId: { nested: true }, campaignId: "launch" }
+      })
+    });
+    assert.equal(badReferral.status, 400);
+
+    const badGet = await worker.dispatchFetch("https://bitagent.example/api/workflows?id=not-valid");
+    assert.equal(badGet.status, 400);
+    assert.equal(badGet.headers.get("cache-control"), "no-store");
+
+    let state = await operation(worker, { operation: "start" });
+    state = await operation(worker, { operation: "connect", workflowId: state.id });
+    state = await operation(worker, { operation: "prepare_deposit", workflowId: state.id });
+    state = await operation(worker, { operation: "confirm_deposit", workflowId: state.id, amountSats: "250000" });
+
+    // Oversized Base58 address must fail fast without BigInt CPU exhaustion.
+    const hugeBase58 = await worker.dispatchFetch("https://bitagent.example/api/workflows", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        operation: "simulate_withdrawal",
+        workflowId: state.id,
+        amountSats: "50000",
+        destinationAddress: "2".repeat(50_000)
+      })
+    });
+    assert.equal(hugeBase58.status, 400);
+
+    // Complete strategy flow and verify replay/downgrade attempts are rejected.
+    state = await operation(worker, { operation: "simulate_strategy", workflowId: state.id, amountSats: "100000" });
+    state = await operation(worker, { operation: "request_approval", workflowId: state.id });
+    const badDecision = await worker.dispatchFetch("https://bitagent.example/api/workflows", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ operation: "resolve_approval", workflowId: state.id, decision: "maybe" })
+    });
+    assert.equal(badDecision.status, 400);
+
+    state = await operation(worker, { operation: "resolve_approval", workflowId: state.id, decision: "approve" });
+    state = await operation(worker, { operation: "execute", workflowId: state.id });
+    state = await operation(worker, { operation: "verify", workflowId: state.id });
+    assert.equal(state.execution.status, "verified");
+
+    const replayVerify = await worker.dispatchFetch("https://bitagent.example/api/workflows", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ operation: "verify", workflowId: state.id })
+    });
+    assert.equal(replayVerify.status, 400);
+
+    const downgradeExecute = await worker.dispatchFetch("https://bitagent.example/api/workflows", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ operation: "execute", workflowId: state.id })
+    });
+    assert.equal(downgradeExecute.status, 400);
+
+    const reRequestApproval = await worker.dispatchFetch("https://bitagent.example/api/workflows", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ operation: "request_approval", workflowId: state.id })
+    });
+    assert.equal(reRequestApproval.status, 400);
+  });
+});
+
+test("wallet session guard rejects mainnet chainId, NaN expiry, native calldata, and tampered sessions", async () => {
+  const { assertApprovedPlan, decimalToHex, publicSession, sha256 } = await import("../app/wallets/session.ts");
+  const session = await publicSession("phantom", [{
+    environment: "ethereum",
+    network: "sepolia",
+    address: "0x1111111111111111111111111111111111111111",
+    caip2: "eip155:11155111",
+    caip10: "eip155:11155111:0x1111111111111111111111111111111111111111"
+  }]);
+
+  const makePlan = async (overrides = {}) => {
+    const unsigned = {
+      version: 1,
+      rail: "direct_wallet",
+      provider: "phantom",
+      environment: "ethereum",
+      network: "sepolia",
+      chainId: 11155111,
+      caip2: "eip155:11155111",
+      action: "native_transfer",
+      from: "0x1111111111111111111111111111111111111111",
+      to: "0x2222222222222222222222222222222222222222",
+      valueWei: "1000",
+      data: "0x",
+      gasLimit: "21000",
+      maxFeePerGasWei: "2000000000",
+      maxPriorityFeePerGasWei: "1000000000",
+      maximumNetworkFeeWei: "42000000000000",
+      effects: [{ label: "Send", amount: "1000 wei" }],
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      status: "simulated",
+      ...overrides
+    };
+    const simulationHash = await sha256(unsigned);
+    return { ...unsigned, simulationHash };
+  };
+
+  const valid = await makePlan();
+  await assertApprovedPlan("phantom", session, valid, valid.simulationHash);
+
+  const mainnet = await makePlan({ chainId: 1 });
+  await assert.rejects(() => assertApprovedPlan("phantom", session, mainnet, mainnet.simulationHash), /Sepolia/i);
+
+  const nanExpiry = await makePlan({ expiresAt: "not-a-date" });
+  await assert.rejects(() => assertApprovedPlan("phantom", session, nanExpiry, nanExpiry.simulationHash), /stale/i);
+
+  const smuggledCalldata = await makePlan({ data: "0x095ea7b3" });
+  await assert.rejects(() => assertApprovedPlan("phantom", session, smuggledCalldata, smuggledCalldata.simulationHash), /calldata/i);
+
+  const tamperedSession = { ...session, sessionHash: "0".repeat(64) };
+  await assert.rejects(() => assertApprovedPlan("phantom", tamperedSession, valid, valid.simulationHash), /integrity/i);
+
+  assert.throws(() => decimalToHex("-1"), /Invalid unsigned integer/i);
+  assert.equal(decimalToHex("255"), "0xff");
+});

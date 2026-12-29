@@ -4,6 +4,47 @@ const DEMO_ADDRESS = "tb1qaq2r94k56d0p3jfelkwf8e4ec3cf826fc32fx7";
 const BECH32_ALPHABET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const BECH32M_CONST = 0x2bc830a3;
+const MAX_BITCOIN_SUPPLY_SATS = 2_100_000_000_000_000n;
+const WORKFLOW_ID_PATTERN = /^workflow_[a-f0-9]{24,64}$/;
+const REFERRAL_FIELD_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/;
+const POSITIVE_SATS_PATTERN = /^[1-9]\d{0,15}$/;
+const SECRET_KEY_PATTERN = /(?:private.?key|seed|mnemonic|recovery.?phrase|passphrase|secret|wif|xprv|tprv|nsec)/i;
+const MAX_SECRET_SCAN_DEPTH = 16;
+const MAX_ORIGIN_WALLET_ACCOUNTS = 16;
+
+class WorkflowError extends Error {
+  constructor(message: string, readonly status = 400) {
+    super(message);
+  }
+}
+
+function parsePositiveSats(value: unknown, label: string): bigint {
+  if (typeof value !== "string" || !POSITIVE_SATS_PATTERN.test(value)) {
+    throw new WorkflowError(`${label} must be a positive integer satoshi amount`);
+  }
+  const amount = BigInt(value);
+  if (amount <= 0n || amount > MAX_BITCOIN_SUPPLY_SATS) {
+    throw new WorkflowError(`${label} exceeds valid Bitcoin supply bounds`);
+  }
+  return amount;
+}
+
+function parseOptionalReferralField(value: unknown, label: string): string | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string" || !REFERRAL_FIELD_PATTERN.test(value)) {
+    throw new WorkflowError(`Referral ${label} is invalid`);
+  }
+  return value;
+}
+
+function enforceSameOrigin(request: Request): void {
+  const origin = request.headers.get("origin");
+  if (!origin) return;
+  const requestOrigin = new URL(request.url).origin;
+  if (origin !== requestOrigin) {
+    throw new WorkflowError("Cross-origin workflow mutation is forbidden", 403);
+  }
+}
 
 function bech32Polymod(values: number[]) {
   const generators = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
@@ -40,6 +81,7 @@ function convertBits(values: number[], from: number, to: number) {
 
 async function isValidTestnetAddress(address: string) {
   try {
+    if (typeof address !== "string" || address.length < 14 || address.length > 90) return false;
     if (/^tb1/i.test(address)) {
       if (address !== address.toLowerCase() && address !== address.toUpperCase()) return false;
       const normalized = address.toLowerCase();
@@ -66,13 +108,14 @@ async function isValidTestnetAddress(address: string) {
       return version === 0 ? checksum === 1 : checksum === BECH32M_CONST;
     }
 
+    if (address.length < 26 || address.length > 35) return false;
     let value = 0n;
     for (const character of address) {
       const digit = BASE58_ALPHABET.indexOf(character);
       if (digit < 0) return false;
       value = value * 58n + BigInt(digit);
     }
-    let hex = value.toString(16);
+    let hex = value === 0n ? "" : value.toString(16);
     if (hex.length % 2) hex = `0${hex}`;
     const decoded = hex
       ? Array.from({ length: hex.length / 2 }, (_, index) =>
@@ -107,27 +150,39 @@ function canonical(value: unknown): string {
 }
 
 async function validateOriginWallet(value: unknown): Promise<NonNullable<WebWorkflow["originWallet"]>> {
-  if (!value || typeof value !== "object") throw new Error("Public origin-wallet session is required");
-  const rejectSecrets = (child: unknown, field = "originWallet") => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new WorkflowError("Public origin-wallet session is required");
+  }
+  const rejectSecrets = (child: unknown, field = "originWallet", depth = 0) => {
+    if (depth > MAX_SECRET_SCAN_DEPTH) {
+      throw new WorkflowError("Origin-wallet payload exceeds maximum nesting depth");
+    }
     if (!child || typeof child !== "object") return;
     for (const [key, nested] of Object.entries(child as Record<string, unknown>)) {
-      if (/(?:private.?key|seed|mnemonic|secret|wif)/i.test(key)) {
-        throw new Error(`Secret-bearing field ${field}.${key} is prohibited`);
+      if (SECRET_KEY_PATTERN.test(key)) {
+        throw new WorkflowError(`Secret-bearing field ${field}.${key} is prohibited`);
       }
-      rejectSecrets(nested, `${field}.${key}`);
+      rejectSecrets(nested, `${field}.${key}`, depth + 1);
     }
   };
   rejectSecrets(value);
   const raw = value as Record<string, unknown>;
-  if (raw.provider !== "phantom" && raw.provider !== "metamask") throw new Error("Unsupported origin-wallet provider");
+  if (raw.provider !== "phantom" && raw.provider !== "metamask") {
+    throw new WorkflowError("Unsupported origin-wallet provider");
+  }
   if (raw.status !== "connected" || !Array.isArray(raw.accounts) || raw.accounts.length === 0) {
-    throw new Error("Origin wallet returned no connected accounts");
+    throw new WorkflowError("Origin wallet returned no connected accounts");
+  }
+  if (raw.accounts.length > MAX_ORIGIN_WALLET_ACCOUNTS) {
+    throw new WorkflowError("Origin wallet returned too many accounts");
   }
   if (typeof raw.connectedAt !== "string" || !Number.isFinite(Date.parse(raw.connectedAt))) {
-    throw new Error("Origin-wallet session time is invalid");
+    throw new WorkflowError("Origin-wallet session time is invalid");
   }
   const accounts = raw.accounts.map((entry) => {
-    if (!entry || typeof entry !== "object") throw new Error("Origin-wallet account is invalid");
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new WorkflowError("Origin-wallet account is invalid");
+    }
     const account = entry as Record<string, unknown>;
     const ethereum = account.environment === "ethereum"
       && account.network === "sepolia"
@@ -139,9 +194,11 @@ async function validateOriginWallet(value: unknown): Promise<NonNullable<WebWork
       && account.caip2 === "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
       && typeof account.address === "string"
       && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(account.address);
-    if (!ethereum && !solana) throw new Error("Origin-wallet account does not match a supported testnet scope");
+    if (!ethereum && !solana) {
+      throw new WorkflowError("Origin-wallet account does not match a supported testnet scope");
+    }
     const caip10 = `${account.caip2}:${account.address}`;
-    if (account.caip10 !== caip10) throw new Error("Origin-wallet CAIP-10 account is inconsistent");
+    if (account.caip10 !== caip10) throw new WorkflowError("Origin-wallet CAIP-10 account is inconsistent");
     return {
       environment: account.environment as "ethereum" | "solana",
       network: account.network as "sepolia" | "devnet",
@@ -151,7 +208,7 @@ async function validateOriginWallet(value: unknown): Promise<NonNullable<WebWork
     };
   });
   const expectedHash = await hash(canonical({ provider: raw.provider, accounts, connectedAt: raw.connectedAt }));
-  if (raw.sessionHash !== expectedHash) throw new Error("Origin-wallet session hash is invalid");
+  if (raw.sessionHash !== expectedHash) throw new WorkflowError("Origin-wallet session hash is invalid");
   return {
     provider: raw.provider,
     status: "connected",
@@ -168,30 +225,54 @@ function response(state: WebWorkflow, status = 200) {
   });
 }
 
+function errorResponse(message: string, status: number) {
+  return Response.json({ error: message }, {
+    status,
+    headers: { "cache-control": "no-store" }
+  });
+}
+
 function requireState(state: WebWorkflow | null): WebWorkflow {
-  if (!state) throw new Error("Workflow was not found");
+  if (!state) throw new WorkflowError("Workflow was not found", 404);
   return state;
 }
 
 function fresh(state: WebWorkflow) {
-  if (!state.simulation) throw new Error("Simulate the action first");
-  if (Date.now() >= new Date(state.simulation.expiresAt).getTime()) {
-    throw new Error("The simulation is stale. Simulate again before approval.");
+  if (!state.simulation) throw new WorkflowError("Simulate the action first");
+  const expiresMs = Date.parse(state.simulation.expiresAt);
+  if (!Number.isFinite(expiresMs) || Date.now() >= expiresMs) {
+    throw new WorkflowError("The simulation is stale. Simulate again before approval.");
   }
   return state.simulation;
 }
 
 export async function GET(request: Request) {
   const id = new URL(request.url).searchParams.get("id");
-  if (!id) return Response.json({ error: "id is required" }, { status: 400 });
+  if (!id || !WORKFLOW_ID_PATTERN.test(id)) {
+    return errorResponse("Valid workflow id is required", 400);
+  }
   const state = await getWorkflow(id);
-  if (!state) return Response.json({ error: "Workflow was not found" }, { status: 404 });
+  if (!state) return errorResponse("Workflow was not found", 404);
   return response(state);
 }
 
 export async function POST(request: Request) {
   try {
-    const input = await request.json() as {
+    enforceSameOrigin(request);
+    const contentType = request.headers.get("content-type") || "";
+    if (!contentType.toLowerCase().startsWith("application/json")) {
+      throw new WorkflowError("Content-Type must be application/json", 415);
+    }
+    let parsed: unknown;
+    try {
+      parsed = await request.json();
+    } catch {
+      throw new WorkflowError("Request body must be valid JSON");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new WorkflowError("Request body must be a JSON object");
+    }
+    const input = parsed as {
       operation?: string;
       workflowId?: string;
       amountSats?: string;
@@ -207,23 +288,29 @@ export async function POST(request: Request) {
     };
     const now = new Date().toISOString();
     if (input.operation === "start") {
-      const intended = input.referral?.intendedWorkflow;
+      const rawReferral = input.referral && typeof input.referral === "object" && !Array.isArray(input.referral)
+        ? input.referral
+        : undefined;
+      const intended = rawReferral?.intendedWorkflow;
       const intent = intended === "starter_strategy" || intended === "withdraw_bitcoin"
         ? intended
         : "deposit_bitcoin";
-      const id = `workflow_${(await hash(`${now}:${crypto.randomUUID()}`)).slice(0, 24)}`;
+      const referrerId = parseOptionalReferralField(rawReferral?.referrerId, "referrerId");
+      const campaignId = parseOptionalReferralField(rawReferral?.campaignId, "campaignId");
+      const strategyTemplateId = parseOptionalReferralField(rawReferral?.strategyTemplateId, "strategyTemplateId");
+      const id = `workflow_${(await hash(`${now}:${crypto.randomUUID()}`)).slice(0, 32)}`;
       const state: WebWorkflow = {
         id,
         stage: "wallet_required",
         currentIntent: intent,
         wallet: { connected: false, confirmedBalanceSats: "0" },
         deposit: { status: "not_started", confirmations: 0, requiredConfirmations: 2 },
-        referral: input.referral?.referrerId && input.referral.campaignId
+        referral: referrerId && campaignId
           ? {
-              referrerId: input.referral.referrerId,
-              campaignId: input.referral.campaignId,
+              referrerId,
+              campaignId,
               intendedWorkflow: intent,
-              strategyTemplateId: input.referral.strategyTemplateId,
+              strategyTemplateId,
               status: "pending"
             }
           : undefined,
@@ -233,15 +320,24 @@ export async function POST(request: Request) {
       return response(state, 201);
     }
 
-    const state = requireState(await getWorkflow(String(input.workflowId || "")));
+    const workflowId = typeof input.workflowId === "string" ? input.workflowId : "";
+    if (!WORKFLOW_ID_PATTERN.test(workflowId)) {
+      throw new WorkflowError("Workflow was not found", 404);
+    }
+    const state = requireState(await getWorkflow(workflowId));
     if (input.operation === "connect_origin_wallet") {
       state.originWallet = await validateOriginWallet(input.originWallet);
     } else if (input.operation === "connect") {
-      state.wallet.connected = true;
-      state.wallet.address = DEMO_ADDRESS;
-      state.stage = "deposit_address_ready";
+      if (!state.wallet.connected) {
+        state.wallet.connected = true;
+        state.wallet.address = DEMO_ADDRESS;
+        state.stage = "deposit_address_ready";
+      }
     } else if (input.operation === "prepare_deposit") {
-      if (!state.wallet.connected) throw new Error("Connect the demo wallet first");
+      if (!state.wallet.connected) throw new WorkflowError("Connect the demo wallet first");
+      if (state.deposit.status === "confirmed") {
+        throw new WorkflowError("Deposit is already confirmed for this workflow");
+      }
       state.deposit = {
         status: "awaiting",
         confirmations: 0,
@@ -250,9 +346,8 @@ export async function POST(request: Request) {
       };
       state.stage = "deposit_pending";
     } else if (input.operation === "confirm_deposit") {
-      if (state.deposit.status !== "awaiting") throw new Error("Prepare the deposit address first");
-      const amount = BigInt(input.amountSats || "0");
-      if (amount <= 0n) throw new Error("Deposit amount must be positive");
+      if (state.deposit.status !== "awaiting") throw new WorkflowError("Prepare the deposit address first");
+      const amount = parsePositiveSats(input.amountSats, "Deposit amount");
       const txid = await hash(`${state.id}:deposit`);
       state.deposit = {
         ...state.deposit,
@@ -265,11 +360,13 @@ export async function POST(request: Request) {
       state.wallet.confirmedBalanceSats = amount.toString();
       state.stage = "deposit_confirmed";
     } else if (input.operation === "simulate_strategy") {
-      if (state.deposit.status !== "confirmed") throw new Error("The Bitcoin deposit is not confirmed");
-      const amount = BigInt(input.amountSats || "0");
+      if (!state.wallet.connected || state.deposit.status !== "confirmed") {
+        throw new WorkflowError("The Bitcoin deposit is not confirmed");
+      }
+      const amount = parsePositiveSats(input.amountSats, "Strategy amount");
       const fee = 900n;
       const balance = BigInt(state.wallet.confirmedBalanceSats);
-      if (amount <= 0n || amount + fee > balance) throw new Error("Insufficient confirmed balance");
+      if (amount + fee > balance) throw new WorkflowError("Insufficient confirmed balance");
       const expectedAtoms = amount * 6500000n / 100n;
       const payload = `tl5${(1).toString(36)},${(2).toString(36)},${amount.toString(36)},${expectedAtoms.toString(36)},0,1`;
       const expiresAt = new Date(Date.now() + 60_000).toISOString();
@@ -293,14 +390,15 @@ export async function POST(request: Request) {
       state.execution = undefined;
       state.stage = "strategy_simulated";
     } else if (input.operation === "simulate_withdrawal") {
-      const amount = BigInt(input.amountSats || "0");
+      if (!state.wallet.connected) throw new WorkflowError("Connect the demo wallet first");
+      const amount = parsePositiveSats(input.amountSats, "Withdrawal amount");
       const fee = 600n;
       const balance = BigInt(state.wallet.confirmedBalanceSats);
-      const destinationAddress = String(input.destinationAddress || "");
+      const destinationAddress = typeof input.destinationAddress === "string" ? input.destinationAddress : "";
       if (!(await isValidTestnetAddress(destinationAddress))) {
-        throw new Error("Enter a valid Bitcoin testnet address");
+        throw new WorkflowError("Enter a valid Bitcoin testnet address");
       }
-      if (amount <= 0n || amount + fee > balance) throw new Error("Insufficient confirmed balance");
+      if (amount + fee > balance) throw new WorkflowError("Insufficient confirmed balance");
       const expiresAt = new Date(Date.now() + 60_000).toISOString();
       state.currentIntent = "withdraw_bitcoin";
       state.simulation = {
@@ -318,11 +416,22 @@ export async function POST(request: Request) {
       state.stage = "withdrawal_simulated";
     } else if (input.operation === "request_approval") {
       const simulation = fresh(state);
+      if (state.execution) {
+        throw new WorkflowError("This simulation has already been executed");
+      }
       state.approval = { status: "pending", simulationHash: simulation.hash };
       state.stage = `${simulation.action === "starter_strategy" ? "strategy" : "withdrawal"}_approval_pending`;
     } else if (input.operation === "resolve_approval") {
       const simulation = fresh(state);
-      if (state.approval?.status !== "pending") throw new Error("No wallet approval is pending");
+      if (state.execution) {
+        throw new WorkflowError("This simulation has already been executed");
+      }
+      if (state.approval?.status !== "pending" || state.approval.simulationHash !== simulation.hash) {
+        throw new WorkflowError("No wallet approval is pending");
+      }
+      if (input.decision !== "approve" && input.decision !== "reject") {
+        throw new WorkflowError("Approval decision must be approve or reject");
+      }
       state.approval.status = input.decision === "approve" ? "approved" : "rejected";
       state.stage = state.approval.status === "approved"
         ? `${simulation.action === "starter_strategy" ? "strategy" : "withdrawal"}_approved`
@@ -330,7 +439,10 @@ export async function POST(request: Request) {
     } else if (input.operation === "execute") {
       const simulation = fresh(state);
       if (state.approval?.status !== "approved" || state.approval.simulationHash !== simulation.hash) {
-        throw new Error("The exact simulation is not approved");
+        throw new WorkflowError("The exact simulation is not approved");
+      }
+      if (state.execution?.status === "verified") {
+        throw new WorkflowError("This simulation has already been verified");
       }
       if (!state.execution) {
         state.execution = {
@@ -344,8 +456,15 @@ export async function POST(request: Request) {
       state.stage = `${simulation.action === "starter_strategy" ? "strategy" : "withdrawal"}_submitted`;
     } else if (input.operation === "verify") {
       const simulation = state.simulation;
-      if (!simulation) throw new Error("Execute the approved simulation first");
-      if (!state.execution) throw new Error("Execute the approved simulation first");
+      if (!simulation || !state.execution) {
+        throw new WorkflowError("Execute the approved simulation first");
+      }
+      if (state.approval?.status !== "approved" || state.approval.simulationHash !== simulation.hash) {
+        throw new WorkflowError("The exact simulation is not approved");
+      }
+      if (state.execution.status !== "submitted") {
+        throw new WorkflowError("This execution has already been verified");
+      }
       state.execution.status = "verified";
       state.wallet.confirmedBalanceSats = simulation.balanceAfterSats;
       state.stage = `${simulation.action === "starter_strategy" ? "strategy" : "withdrawal"}_verified`;
@@ -353,14 +472,15 @@ export async function POST(request: Request) {
         state.referral.status = "activated";
       }
     } else {
-      throw new Error("Unsupported operation");
+      throw new WorkflowError("Unsupported operation");
     }
     state.updatedAt = now;
     await saveWorkflow(state);
     return response(state);
   } catch (error) {
-    return Response.json({
-      error: error instanceof Error ? error.message : "Workflow action failed"
-    }, { status: 400 });
+    if (error instanceof WorkflowError) {
+      return errorResponse(error.message, error.status);
+    }
+    return errorResponse("Workflow action failed", 500);
   }
 }
