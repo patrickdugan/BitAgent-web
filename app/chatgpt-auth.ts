@@ -56,6 +56,7 @@ export function chatGPTSignOutPath(returnTo = "/"): string {
 
 function safeRelativeReturnPath(value: string): string {
   if (!value.startsWith("/") || value.startsWith("//")) return "/";
+  if (value.includes("\\") || /[\u0000-\u001f\u007f]/.test(value)) return "/";
 
   let url: URL;
   try {
@@ -64,16 +65,21 @@ function safeRelativeReturnPath(value: string): string {
     return "/";
   }
   if (url.origin !== "https://app.local") return "/";
+  if (!url.pathname.startsWith("/") || url.pathname.startsWith("//")) return "/";
   if (isReservedAuthPath(url.pathname)) return "/";
 
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
 function isReservedAuthPath(pathname: string): boolean {
+  const normalized = pathname.toLowerCase();
   return (
-    pathname === SIGN_IN_PATH ||
-    pathname === SIGN_OUT_PATH ||
-    pathname === CALLBACK_PATH
+    normalized === SIGN_IN_PATH ||
+    normalized.startsWith(`${SIGN_IN_PATH}/`) ||
+    normalized === SIGN_OUT_PATH ||
+    normalized.startsWith(`${SIGN_OUT_PATH}/`) ||
+    normalized === CALLBACK_PATH ||
+    normalized.startsWith(`${CALLBACK_PATH}/`)
   );
 }
 

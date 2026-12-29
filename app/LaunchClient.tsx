@@ -181,16 +181,20 @@ export function LaunchClient() {
     event.preventDefault();
     const message = input.trim();
     if (!message || !state) return;
-    setMessages((items) => [...items, { role: "user", text: message }]);
     setInput("");
 
-    if (/(seed phrase|private key|mnemonic|wif)/i.test(message)) {
-      setMessages((items) => [...items, {
-        role: "agent",
-        text: "Do not share that secret. BitAgent uses only public wallet sessions and can never sign for you."
-      }]);
+    if (/(seed phrase|private key|mnemonic|wif|recovery phrase|xprv|tprv|\b[5KL][1-9A-HJ-NP-Za-km-z]{50,51}\b)/i.test(message)) {
+      setMessages((items) => [
+        ...items,
+        { role: "user", text: "[Redacted — never paste private keys or recovery phrases]" },
+        {
+          role: "agent",
+          text: "Do not share that secret. BitAgent uses only public wallet sessions and can never sign for you."
+        }
+      ]);
       return;
     }
+    setMessages((items) => [...items, { role: "user", text: message }]);
     if (/(autonomous|every asset|leverage|perpetual|option|second strategy)/i.test(message)) {
       setMessages((items) => [...items, {
         role: "agent",
